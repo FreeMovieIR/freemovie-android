@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, "001-tv-app" ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build Debug APKs (TV & Mobile) & Run Unit Tests
+        run: |
+          if [ -x ./gradlew ]; then
+            ./gradlew assembleTvDebug assembleMobileDebug testTvDebugUnitTest testMobileDebugUnitTest :core:model:test --no-daemon
+          else
+            gradle assembleTvDebug assembleMobileDebug testTvDebugUnitTest testMobileDebugUnitTest :core:model:test --no-daemon
+          fi
+      - name: Check SC-006 (No Provider Name Leak)
+        run: |
+          bash scripts/check-apk-sources.sh app/build/outputs/apk/tv/debug/app-tv-debug.apk
+          bash scripts/check-apk-sources.sh app/build/outputs/apk/mobile/debug/app-mobile-debug.apk
