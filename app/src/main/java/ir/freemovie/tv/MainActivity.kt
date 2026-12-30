@@ -7,11 +7,15 @@ import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -22,14 +26,20 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import ir.freemovie.tv.core.designsystem.theme.FmColors
 import ir.freemovie.tv.core.designsystem.theme.FmTheme
+import ir.freemovie.tv.core.designsystem.theme.LocalCompactLayout
+import ir.freemovie.tv.remote.ParsedQrPair
 import ir.freemovie.tv.remote.RemoteCommandBus
 import ir.freemovie.tv.remote.RemoteManager
+import ir.freemovie.tv.remote.RemoteQrHelper
 import ir.freemovie.tv.remote.RemoteUiEvent
+import ir.freemovie.tv.remote.TvConnectManager
 import ir.freemovie.tv.ui.cinephile.PassportScreen
 import ir.freemovie.tv.ui.cinephile.PassportViewModel
 import ir.freemovie.tv.ui.cinephile.RouletteScreen
 import ir.freemovie.tv.ui.cinephile.RouletteViewModel
+import ir.freemovie.tv.ui.connect.TvConnectScreen
 import ir.freemovie.tv.ui.detail.DetailScreen
 import ir.freemovie.tv.ui.detail.DetailViewModel
 import ir.freemovie.tv.ui.downloads.DownloadsScreen
@@ -49,11 +59,16 @@ import java.io.File
 
 class MainActivity : ComponentActivity() {
     private val pendingDeepLink = mutableStateOf<Pair<String, Int>?>(null)
+    private val pendingPairLink = mutableStateOf<ParsedQrPair?>(null)
     private val remoteManager: RemoteManager by inject()
+    private val tvConnectManager: TvConnectManager by inject()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pendingDeepLink.value = parseDetailDeepLink(intent)
+        if (BuildConfig.IS_MOBILE) {
+            pendingPairLink.value = parsePairDeepLink(intent)
+        }
         if (!BuildConfig.IS_MOBILE) {
             remoteManager.startIfEnabled()
         }
@@ -62,6 +77,11 @@ class MainActivity : ComponentActivity() {
                 FreeMovieNavHost(
                     deepLinkTarget = pendingDeepLink.value,
                     onDeepLinkConsumed = { pendingDeepLink.value = null },
+                    pairLinkTarget = pendingPairLink.value,
+                    onPairLinkConsumed = { target ->
+                        pendingPairLink.value = null
+                        tvConnectManager.pair(target.host, target.port, target.pin)
+                    },
                     onDispatchRemoteKey = { key -> dispatchRemoteKey(key) },
                 )
             }
@@ -94,6 +114,14 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         parseDetailDeepLink(intent)?.let { pendingDeepLink.value = it }
+        if (BuildConfig.IS_MOBILE) {
+            parsePairDeepLink(intent)?.let { pendingPairLink.value = it }
+        }
+    }
+
+    private fun parsePairDeepLink(intent: Intent?): ParsedQrPair? {
+        val raw = intent?.data?.toString() ?: return null
+        return RemoteQrHelper.parsePairUri(raw)
     }
 
     private fun parseDetailDeepLink(intent: Intent?): Pair<String, Int>? {
@@ -116,15 +144,23 @@ private object Routes {
     const val DOWNLOADS = "downloads"
     const val SETTINGS = "settings"
     const val REMOTE_INTRO = "remote_intro"
+    const val TV_CONNECT = "tv_connect"
     const val DETAIL = "detail/{type}/{tmdbId}"
-    const val PLAYER = "player?titleId={titleId}&title={title}&url={url}&season={season}&episode={episode}"
+    const val PLAYER = "player?titleId={titleId}&title={title}&url={url}&season={season}&episode={episode}&startPosMs={startPosMs}"
 
     fun detail(type: String, tmdbId: Int) = "detail/$type/$tmdbId"
-    fun player(titleId: String, title: String, url: String, season: Int? = null, episode: Int? = null): String {
+    fun player(
+        titleId: String,
+        title: String,
+        url: String,
+        season: Int? = null,
+        episode: Int? = null,
+        startPositionMs: Long = 0L,
+    ): String {
         val encTitle = Uri.encode(title)
         val encUrl = Uri.encode(url)
         val encId = Uri.encode(titleId)
-        return "player?titleId=$encId&title=$encTitle&url=$encUrl&season=${season ?: -1}&episode=${episode ?: -1}"
+        return "player?titleId=$encId&title=$encTitle&url=$encUrl&season=${season ?: -1}&episode=${episode ?: -1}&startPosMs=${startPositionMs.coerceAtLeast(0L)}"
     }
 }
 
@@ -132,6 +168,8 @@ private object Routes {
 private fun FreeMovieNavHost(
     deepLinkTarget: Pair<String, Int>? = null,
     onDeepLinkConsumed: () -> Unit = {},
+    pairLinkTarget: ParsedQrPair? = null,
+    onPairLinkConsumed: (ParsedQrPair) -> Unit = {},
     onDispatchRemoteKey: (String) -> Unit = {},
 ) {
     val navController = rememberNavController()
@@ -200,6 +238,7 @@ private fun FreeMovieNavHost(
                                     url = req.url,
                                     season = req.season,
                                     episode = req.episode,
+                                    startPositionMs = req.startPositionMs,
                                 ),
                             )
                         } else if (req.tmdbId > 0) {
@@ -226,6 +265,15 @@ private fun FreeMovieNavHost(
         }
     }
 
+    LaunchedEffect(pairLinkTarget) {
+        pairLinkTarget?.let { target ->
+            onPairLinkConsumed(target)
+            navController.navigate(Routes.TV_CONNECT) {
+                launchSingleTop = true
+            }
+        }
+    }
+
     val showMobileBottomBar = BuildConfig.IS_MOBILE && cleanRoute in setOf(
         Routes.HOME,
         Routes.SEARCH,
@@ -234,7 +282,20 @@ private fun FreeMovieNavHost(
         Routes.SETTINGS,
     )
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    val rootModifier = Modifier
+        .fillMaxSize()
+        .background(FmColors.Background)
+        .let { m ->
+            if (BuildConfig.IS_MOBILE && cleanRoute != "player") {
+                val withTop = m.statusBarsPadding()
+                if (showMobileBottomBar) withTop else withTop.navigationBarsPadding()
+            } else {
+                m
+            }
+        }
+
+    CompositionLocalProvider(LocalCompactLayout provides BuildConfig.IS_MOBILE) {
+    Column(modifier = rootModifier) {
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             NavHost(navController = navController, startDestination = Routes.HOME) {
         composable(Routes.HOME) {
@@ -250,6 +311,7 @@ private fun FreeMovieNavHost(
                 onNavigateSettings = { navController.navigate(Routes.SETTINGS) },
                 onNavigateRoulette = { navController.navigate(Routes.ROULETTE) },
                 onNavigatePassport = { navController.navigate(Routes.PASSPORT) },
+                onNavigateTvConnect = { navController.navigate(Routes.TV_CONNECT) },
             )
         }
 
@@ -297,6 +359,7 @@ private fun FreeMovieNavHost(
                 navArgument("url") { type = NavType.StringType; defaultValue = "" },
                 navArgument("season") { type = NavType.IntType; defaultValue = -1 },
                 navArgument("episode") { type = NavType.IntType; defaultValue = -1 },
+                navArgument("startPosMs") { type = NavType.LongType; defaultValue = 0L },
             ),
         ) { entry ->
             val titleId = entry.arguments?.getString("titleId").orEmpty()
@@ -304,12 +367,14 @@ private fun FreeMovieNavHost(
             val url = entry.arguments?.getString("url").orEmpty()
             val season = entry.arguments?.getInt("season")?.takeIf { it > 0 }
             val episode = entry.arguments?.getInt("episode")?.takeIf { it > 0 }
+            val startPosMs = entry.arguments?.getLong("startPosMs")?.coerceAtLeast(0L) ?: 0L
             PlayerScreen(
                 titleId = titleId,
                 title = title,
                 url = url,
                 seasonNumber = season,
                 episodeNumber = episode,
+                startPositionMs = startPosMs,
                 onBack = { navController.popBackStack() },
             )
         }
@@ -344,6 +409,25 @@ private fun FreeMovieNavHost(
         composable(Routes.SETTINGS) {
             SettingsScreen(
                 onOpenRemoteIntro = { navController.navigate(Routes.REMOTE_INTRO) },
+                onOpenTvConnect = { navController.navigate(Routes.TV_CONNECT) },
+            )
+        }
+
+        composable(Routes.TV_CONNECT) {
+            TvConnectScreen(
+                onBack = { navController.popBackStack() },
+                onPullToPhone = { titleId, title, url, season, episode, positionMs ->
+                    navController.navigate(
+                        Routes.player(
+                            titleId = titleId,
+                            title = title,
+                            url = url,
+                            season = season,
+                            episode = episode,
+                            startPositionMs = positionMs,
+                        ),
+                    )
+                },
             )
         }
 
@@ -370,5 +454,6 @@ private fun FreeMovieNavHost(
                 },
             )
         }
+    }
     }
 }
